@@ -4,6 +4,7 @@
 #include "registry.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
+#include "strata/quant/iq1s_unfold.hpp"
 #include "strata/quant/isa.hpp"
 
 namespace strata::quant {
@@ -114,5 +115,12 @@ const ActKernel* act_kernel(Type act, Arith a, Isa max_isa) noexcept {
 }
 
 const ActKernel* act_kernel(Type act, Arith a) noexcept { return act_kernel(act, a, best_isa()); }
+
+#ifndef STRATA_QUANT_X86_TIERS
+// (no x86 tiers here: the unfolded IQ1_S dot, strata/quant/iq1s_unfold.hpp, is not offered)
+bool iq1s_unfold_ok() noexcept { return false; }
+void iq1s_unfold_rows(const void*, void*, size_t, int) noexcept {}
+void iq1s_unfold_dot_rows(int, const void*, size_t, const void* const*, int, float* const*, int, int) noexcept {}
+#endif
 
 }  // namespace strata::quant

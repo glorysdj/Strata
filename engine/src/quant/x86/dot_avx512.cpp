@@ -14,6 +14,7 @@
 #include "../generic.hpp"
 #include "../registry.hpp"
 #include "strata/quant/dot.hpp"
+#include "strata/quant/iq1s_unfold.hpp"
 
 // MSVC cl.exe under /arch:AVX512 exposes _mm256_dpbusd_epi32, _mm512_dpbusd_epi32, and _mm512_dpwssd_epi32 in <immintrin.h>
 // without predefining __AVX512VNNI__; define it for this TU (gated at runtime by caps() checking CPUID AVX512_VNNI).
@@ -1271,6 +1272,9 @@ void dot_iq1_m_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_REST
     *s = hsum_float_8(accum1) + IQ1M_DELTA * hsum_float_8(accum2);
 }
 
+// IQ1_S unfolded layout and its dot (iq1s_unfold.hpp)
+#include "iq1s_unfold.hpp"
+
 }  // namespace avx512
 
 namespace {
@@ -1307,6 +1311,28 @@ const DotX4Kernel kX4Table[] = {
 
 DotTable avx512_dot_table() noexcept { return {kTable, (int) (sizeof kTable / sizeof kTable[0])}; }
 DotTable avx512_gather_dot_table() noexcept { return {kGatherTable, (int) (sizeof kGatherTable / sizeof kGatherTable[0])}; }
+// public entry points of strata/quant/iq1s_unfold.hpp
+bool iq1s_unfold_ok() noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return false;   // (not checked against MSVC's contraction of the float steps)
+#else
+    const Caps& c = caps();
+    return c.avx512 && c.avx512_vnni && c.gather_fast && c.avx2;
+#endif
+}
+void iq1s_unfold_rows(const void* src, void* dst, size_t nrows, int k) noexcept {
+    const int nb = k / QK_K;
+    const block_iq1_s* x = (const block_iq1_s*) src;
+    avx512::block_iq1_s_u* o = (avx512::block_iq1_s_u*) dst;
+    for (size_t r = 0; r < nrows; ++r) avx512::iq1s_unfold_row(x + r * nb, o + r * nb, nb);
+}
+void iq1s_unfold_dot_rows(int k, const void* w, size_t ub, const void* const* act, int nt, float* const* out, int r0, int r1) noexcept {
+    for (int r = r0; r < r1; ++r) {
+        const avx512::block_iq1_s_u* row = (const avx512::block_iq1_s_u*) ((const uint8_t*) w + (size_t) r * ub);
+        for (int t = 0; t < nt; ++t) avx512::dot_iq1_s_u_q8_K(k, &out[t][r], row, (const block_q8_K*) act[t]);
+    }
+}
+
 DotX4Table avx512_dot_x4_table() noexcept { return {kX4Table, (int) (sizeof kX4Table / sizeof kX4Table[0])}; }
 
 }  // namespace strata::quant
