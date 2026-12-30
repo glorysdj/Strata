@@ -8,6 +8,7 @@
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/dot.hpp"
 #include "strata/quant/isa.hpp"
+#include "strata/quant/iq1s_unfold.hpp"
 #include "strata/quant/selfcheck.hpp"
 #include "strata/quant/types.hpp"
 
@@ -197,6 +198,50 @@ void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             ff[t][r] = g / (1.0f + std::exp(-g)) * u;
         }
     }
+}
+
+bool iq1s_unfold_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_IQ1S_UNFOLD");
+        return v != nullptr && std::atoi(v) != 0 && sq::iq1s_unfold_ok();
+    }();
+    return on;
+}
+size_t iq1s_u_row_bytes(int k) { return sq::iq1s_unfold_row_bytes(k); }
+void iq1s_u_unfold(const uint8_t* src, uint8_t* dst, int rows, int k) { sq::iq1s_unfold_rows(src, dst, (size_t) rows, k); }
+
+void iq1s_u_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                    float* const* ff, int r0, int r1, float limit) {
+    constexpr int kMaxTok = 64;
+    static thread_local std::vector<float> tmp[kMaxTok];
+    float* uo[kMaxTok];
+    if (nt > kMaxTok) {
+        for (int t0 = 0; t0 < nt; t0 += kMaxTok)
+            iq1s_u_gate_up(f, gate, up, act + t0, (nt - t0 < kMaxTok) ? (nt - t0) : kMaxTok, ff + t0, r0, r1, limit);
+        return;
+    }
+    for (int t = 0; t < nt; ++t) {
+        tmp[t].resize(static_cast<size_t>(r1));
+        uo[t] = tmp[t].data();
+    }
+    const size_t ub = sq::iq1s_unfold_row_bytes(f.n_embd);
+    sq::iq1s_unfold_dot_rows(f.n_embd, gate, ub, act, nt, ff, r0, r1);
+    sq::iq1s_unfold_dot_rows(f.n_embd, up, ub, act, nt, uo, r0, r1);
+    for (int t = 0; t < nt; ++t) {
+        for (int r = r0; r < r1; ++r) {
+            float g = ff[t][r];
+            float u = uo[t][r];
+            if (limit > 0.0f) {
+                g = g < limit ? g : limit;
+                u = u < -limit ? -limit : (u > limit ? limit : u);
+            }
+            ff[t][r] = g / (1.0f + std::exp(-g)) * u;
+        }
+    }
+}
+
+void iq1s_u_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+    sq::iq1s_unfold_dot_rows(f.n_ff, down, sq::iq1s_unfold_row_bytes(f.n_ff), hq, nt, out, r0, r1);
 }
 
 void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {

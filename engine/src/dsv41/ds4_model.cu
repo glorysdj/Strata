@@ -73,6 +73,9 @@ extern "C" void ds4_busy_end();
 #include <future>
 #include <map>
 #include <mutex>
+#if defined(_WIN32)
+#include <malloc.h>   // _aligned_malloc (the unfolded IQ1_S copies)
+#endif
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -2282,6 +2285,7 @@ struct Model::Impl {
             if (ram_pinned || (i < zc_chunk.size() && zc_chunk[i] == 1)) (void) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
+        iq1s_u_release_all();   // (DS4_IQ1S_UNFOLD's copies)
         for (size_t di = 0; di < prof_pool.size(); ++di) {
             if (cudaSetDevice((int) di) != cudaSuccess) continue;
             for (cudaEvent_t e : prof_pool[di]) (void) cudaEventDestroy(e);
@@ -2829,6 +2833,7 @@ struct Model::Impl {
         return true;
     }
     const uint8_t* mx_mat(const Layer& l, int e, int r) const {   // expert e's matrix r: its RAM-tier slot, else the file's
+        if (iq1s_rel(l, e, r)) return pk.at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r]);   // (its copy released: DS4_IQ1S_UNFOLD)
         if (store) {
             const int s = store->find(l.il, e);
             if (s >= 0) return store->mat(s, r);
@@ -2847,14 +2852,18 @@ struct Model::Impl {
     size_t mx_row_b(const Layer& l, int r) const { return mx_part_bytes(l, r) / (size_t) mx_n(r); }
     // part X's rows [X n / NH, ..) of expert e's matrix r: its copy's part on node X, else where the file has them
     const uint8_t* mx_part_ptr(const Layer& l, int e, int r, int X) const {
-        if (copy_mode && l.ram[(size_t) e] >= 0)
+        if (copy_mode && l.ram[(size_t) e] >= 0 && !iq1s_rel(l, e, r))
             return ram_part[(size_t) l.ram[(size_t) e]][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
         return mx_mat(l, e, r) + (size_t) X * (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
     }
     // a copy's NH parts -> the blob, and back (each matrix's rows of part X at X n / NH rows into the blob's matrix)
-    void ram_to_blob(const Layer& l, int s, uint8_t* blob) const {
+    void ram_to_blob(const Layer& l, int s, uint8_t* blob, int e = -1) const {
         for (int r = 0; r < 3; ++r) {
             const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+            if (e >= 0 && iq1s_rel(l, e, r)) {   // (this matrix's copy was released: the file's bytes, the same ones)
+                std::memcpy(blob + l.lay.trellis[r], mx_mat(l, e, r), nb);
+                continue;
+            }
             for (int X = 0; X < NH; ++X)
                 std::memcpy(blob + l.lay.trellis[r] + (size_t) X * nb, ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r], nb);
         }
@@ -2870,7 +2879,7 @@ struct Model::Impl {
     // inputs of the same range: in each row the blocks [m n_ff / nm / 32, ..)) and back
     bool read_mx(const Layer& l, int e, uint8_t* blob) const {   // (from its RAM-tier slot or copy when it has one)
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) {
-            if (copy_mode) ram_to_blob(l, l.ram[(size_t) e], blob);
+            if (copy_mode) ram_to_blob(l, l.ram[(size_t) e], blob, e);
             else std::memcpy(blob, ram_slots[(size_t) l.ram[(size_t) e]], l.blob);
             return true;
         }
@@ -4208,6 +4217,15 @@ struct Model::Impl {
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
         init_store();      // (last: the store's arena is registered with the driver - page-locked memory the other pinned allocations must come before)
         preload_store();
+        if (gg::iq1s_unfold_enabled()) {   // DS4_IQ1S_UNFOLD=1: every layer's CPU-lane IQ1_S experts rewritten now, not in the first tokens
+            const double tu = now_ms();
+            for (const Layer& l : L) iq1s_u_prepare(l, std::vector<Ent>(), true);
+            std::fprintf(stderr, "ds4: IQ1_S unfold at load: %.1f GB in %.1f s; %lld matrices' RAM copies given back\n", (double) iq1s_u_bytes.load() / 1e9,
+                         (now_ms() - tu) / 1e3, iq1s_u_rel_n.load());
+            if (iq1s_u_cmp_bytes.load() > 0)
+                std::fprintf(stderr, "ds4: IQ1S_UNFOLD_CHECK: %.1f GB of released copies compared with the file's bytes, %lld matrices differ\n",
+                             (double) iq1s_u_cmp_bytes.load() / 1e9, iq1s_u_cmp_bad.load());
+        }
         // On by default for a Windows HIP build on an APU (Strix Halo: measured +7.5% decode, no change in the prompt); DS4_NO_VIEW=1 forces it
         // on anywhere, DS4_NO_VIEW=0 turns it off
         bool no_view = std::getenv("DS4_NO_VIEW") != nullptr && std::atoi(std::getenv("DS4_NO_VIEW")) != 0;
@@ -5131,7 +5149,7 @@ struct Model::Impl {
         uint8_t* sb = c.stage + (size_t) it.stage * c.stage_stride;
         for (int r = 0; r < 3; ++r) {
             const uint64_t off = l.mx_off[r] + (uint64_t) e * l.mx_stride[r] + mx_read_off(l, mi, r);
-            it.src[r] = sb + (in_ram || hit ? 0 : off % os::kDirectAlign);
+            it.src[r] = sb + ((in_ram && !iq1s_rel(l, e, r)) || hit ? 0 : off % os::kDirectAlign);   // (a released copy's matrix: read from the file, at its lead)
             sb += flow_region(r);
         }
         it.left.store(in_ram && copy_mode && store_blob == nullptr ? 3 * NH : 3, std::memory_order_relaxed);
@@ -5310,7 +5328,7 @@ struct Model::Impl {
                 const int cs = (copy_mode && it.ram != nullptr && !l.ram.empty()) ? l.ram[(size_t) it.e] : -1;   // (a copy's slot)
                 int nj = 0;
                 for (int r = 0; r < 3; ++r) {
-                    if (cs >= 0) {   // a copy: each matrix's NH parts of rows, side by side into staging
+                    if (cs >= 0 && !iq1s_rel(l, it.e, r)) {   // a copy: each matrix's NH parts of rows, side by side into staging
                         const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
                         for (int X = 0; X < NH; ++X) {
                             IoQueue::Job& j = jobs[nj++];
@@ -5333,7 +5351,7 @@ struct Model::Impl {
                     j.dst = sb;
                     j.left = &it.left;
                     j.bad = &it.bad;
-                    j.mem = it.ram != nullptr ? it.ram + l.lay.trellis[r] + mx_read_off(l, it.mi, r) : nullptr;
+                    j.mem = it.ram != nullptr && cs < 0 ? it.ram + l.lay.trellis[r] + mx_read_off(l, it.mi, r) : nullptr;   // (cs >= 0: a released matrix of a copy, read from the file)
                     j.map = pk.at(l.mx_file[r], j.off);
                     j.keep = it.keep != nullptr ? it.keep + l.lay.trellis[r] : nullptr;
                     sb += flow_region(r);
@@ -9155,6 +9173,140 @@ struct Model::Impl {
         }
     }
 #endif
+    // DS4_IQ1S_UNFOLD=1: the CPU lane's IQ1_S matrices rewritten once as bit masks (strata/quant/iq1s_unfold.hpp: no grid
+    // lookup, the same bits as the AVX2 dot).  A layer's experts that are not in VRAM (slot < 0) are rewritten on the
+    // layer's first use, any other when first routed here; from wherever the lane reads the matrix (the file's mapping, the
+    // RAM copies, one part a NUMA node); not with the expert cache or the SSD store (their contents change); the originals stay
+    // where they are (the stream lane and VRAM copies read them).
+    std::vector<std::vector<std::array<uint8_t*, 3>>> iq1s_u;   // [layer il][expert] -> matrix r's unfolded rows (null: none)
+    std::vector<char> iq1s_u_layer_done;
+    std::atomic<long long> iq1s_u_bytes{0};
+    std::vector<std::vector<char>> iq1s_u_released;   // [layer][expert * 3 + r]: the RAM copy's matrix r was given back (its bytes are read from the file)
+    std::atomic<long long> iq1s_u_cmp_bytes{0}, iq1s_u_cmp_bad{0}, iq1s_u_rel_n{0};
+    bool iq1s_u_oom = false;                          // an unfolded copy could not be allocated: no more are tried
+    bool iq1s_rel(const Layer& l, int e, int r) const {
+        return (size_t) l.il < iq1s_u_released.size() && !iq1s_u_released[(size_t) l.il].empty() &&
+               iq1s_u_released[(size_t) l.il][(size_t) e * 3 + (size_t) r] != 0;
+    }
+    static uint8_t* iq1s_u_alloc(size_t bytes) {
+        bytes = (bytes + 63) & ~size_t{63};
+#if defined(_WIN32)
+        return (uint8_t*) _aligned_malloc(bytes, 64);
+#else
+        return (uint8_t*) std::aligned_alloc(64, bytes);
+#endif
+    }
+    static void iq1s_u_free(uint8_t* p) {
+#if defined(_WIN32)
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
+    void iq1s_u_release_all() {   // (the model's unload)
+        for (auto& lay : iq1s_u)
+            for (auto& ex : lay)
+                for (uint8_t*& m : ex) {
+                    if (m) iq1s_u_free(m);
+                    m = nullptr;
+                }
+        iq1s_u.clear();
+        iq1s_u_released.clear();
+    }
+    std::mutex iq1s_u_mu;
+    std::atomic<long long> iq1s_u_checked{0}, iq1s_u_bad{0};
+    bool iq1s_u_check = false;
+    bool iq1s_u_src_ok(const Layer&, int) const {   // (static contents only: with the expert cache the RAM slots change owners)
+        return !store && !o.expert_cache;
+    }
+    bool iq1s_u_mat_type(const Layer& l, int r) const { return gg::expert_type(l.lay, r) == gg::kTypeIQ1_S; }
+    const uint8_t* iq1s_u_part(const Layer& l, int e, int r, int X) const {   // null: not unfolded
+        if ((size_t) l.il >= iq1s_u.size() || (size_t) e >= iq1s_u[(size_t) l.il].size()) return nullptr;
+        const uint8_t* b = iq1s_u[(size_t) l.il][(size_t) e][(size_t) r];
+        if (!b) return nullptr;
+        const int K = r < 2 ? g.dim : g.ff;
+        return b + (size_t) X * (size_t) (mx_n(r) / NH) * gg::iq1s_u_row_bytes(K);
+    }
+    void iq1s_u_prepare(const Layer& l, const std::vector<Ent>& ents, bool release = false) {   // release: at load, give the unfolded matrices' RAM copies back
+        if (pools.empty() || l.il < 0 || l.il >= 256) return;
+        std::lock_guard<std::mutex> lk(iq1s_u_mu);   // (sized once, never resized: the readers take no lock)
+        if (iq1s_u.empty()) { iq1s_u.resize(256); iq1s_u_layer_done.assign(256, 0); iq1s_u_released.resize(256); }
+        if (iq1s_u_oom) return;
+        auto& L = iq1s_u[(size_t) l.il];
+        if (L.empty()) L.assign((size_t) l.n_exp, std::array<uint8_t*, 3>{nullptr, nullptr, nullptr});
+        auto& R = iq1s_u_released[(size_t) l.il];
+        if (R.empty()) R.assign((size_t) l.n_exp * 3, 0);
+        // the RAM copies of the unfolded matrices can go (the prompt path and the VRAM uploads read the file's bytes instead)
+        // where the copy is plain (one part, not pinned, no cache or store that moves experts)
+        const bool can_release = release && copy_mode && NH == 1 && l.nm == 1 && !ram_pinned && !ln_zc && !o.expert_cache && !store;
+        std::vector<std::pair<int, int>> jobs;   // (expert, matrix)
+        std::vector<char> queued((size_t) l.n_exp * 3, 0);   // (an expert twice in ents: one job)
+        auto want = [&](int e) {
+            if (e < 0 || e >= l.n_exp || !iq1s_u_src_ok(l, e)) return;
+            for (int r = 0; r < 3; ++r)
+                if (iq1s_u_mat_type(l, r) && !L[(size_t) e][(size_t) r] && !queued[(size_t) e * 3 + r] && ((r < 2 ? g.dim : g.ff) % 256 == 0)) {
+                    queued[(size_t) e * 3 + r] = 1;
+                    jobs.push_back({e, r});
+                }
+        };
+        if (!iq1s_u_layer_done[(size_t) l.il]) {
+            iq1s_u_layer_done[(size_t) l.il] = 1;
+            for (int e = 0; e < l.n_exp; ++e)
+                if (l.slot.empty() || l.slot[(size_t) e] < 0) want(e);
+        }
+        for (const Ent& en : ents) want(en.e);
+        if (jobs.empty()) return;
+        pools[0]->run((int) jobs.size(), [&](int j) {
+            const int e = jobs[(size_t) j].first, r = jobs[(size_t) j].second;
+            const int K = r < 2 ? g.dim : g.ff, rows = mx_n(r);
+            const size_t bytes = (size_t) rows * gg::iq1s_u_row_bytes(K);
+            static const double cap_gb = std::getenv("DS4_IQ1S_UNFOLD_MAX_GB") != nullptr ? std::atof(std::getenv("DS4_IQ1S_UNFOLD_MAX_GB")) : 0.0;   // (a limit: the same as running out of memory)
+            uint8_t* d = cap_gb > 0 && (double) (iq1s_u_bytes.load() + (long long) bytes) > cap_gb * 1e9 ? nullptr : iq1s_u_alloc(bytes);
+            if (!d) {   // no room: this matrix and the rest stay on the original path (nothing was released for it)
+                iq1s_u_oom = true;
+                return;
+            }
+            const int part_rows = rows / NH;
+            for (int X = 0; X < NH; ++X)
+                gg::iq1s_u_unfold(mx_part_ptr(l, e, r, X), d + (size_t) X * part_rows * gg::iq1s_u_row_bytes(K), part_rows, K);
+            L[(size_t) e][(size_t) r] = d;
+            iq1s_u_bytes += (long long) bytes;
+#if !defined(_WIN32)
+            if (can_release && !l.ram.empty() && l.ram[(size_t) e] >= 0) {
+                const uint64_t foff = l.mx_off[r] + (uint64_t) e * l.mx_stride[r];
+                const uint8_t* fp = pk.at(l.mx_file[r], foff);
+                uint8_t* cp = ram_part[(size_t) l.ram[(size_t) e]][0] + cp_lay[(size_t) l.il][(size_t) r];
+                const uintptr_t pg = 4096, a0 = ((uintptr_t) cp + pg - 1) & ~(pg - 1), a1 = ((uintptr_t) cp + mx_part_bytes(l, r)) & ~(pg - 1);
+                static const bool cmp = std::getenv("DS4_IQ1S_UNFOLD_CHECK") != nullptr && std::atoi(std::getenv("DS4_IQ1S_UNFOLD_CHECK")) != 0;
+                if (cmp && fp != nullptr) {   // CHECK: the file's bytes (what the prompt path will read) are the copy's, byte for byte
+                    iq1s_u_cmp_bytes += (long long) mx_part_bytes(l, r);
+                    if (std::memcmp(cp, fp, mx_part_bytes(l, r)) != 0) ++iq1s_u_cmp_bad;
+                }
+                if (fp != nullptr && a1 > a0 && madvise((void*) a0, a1 - a0, MADV_DONTNEED) == 0) {
+                    ++iq1s_u_rel_n;
+                    R[(size_t) e * 3 + (size_t) r] = 1;   // (the part-pages at its ends stay: they hold the neighbours' bytes)
+                    {   // the file's pages into the page cache now (the prompt path reads them from there: a read of the matrix into scratch)
+                        thread_local std::vector<uint8_t> scratch;
+                        const size_t nb = mx_part_bytes(l, r);
+                        if (scratch.size() < nb) scratch.resize(nb);
+                        (void) pk.read_at(l.mx_file[r], foff, nb, scratch.data());
+                    }
+                }
+            }
+#endif
+        });
+        if (iq1s_u_oom) {
+            static bool said_oom = false;
+            if (!said_oom) {
+                said_oom = true;
+                std::fprintf(stderr, "ds4: DS4_IQ1S_UNFOLD: out of memory for an unfolded copy (%.1f GB so far): the rest of the CPU lane's IQ1_S experts use the original rows\n",
+                             (double) iq1s_u_bytes.load() / 1e9);
+            }
+        }
+        static const bool say = ds4_dbg("DS4_CPU_LOG") || std::getenv("DS4_PROF") != nullptr;
+        if (say) std::fprintf(stderr, "ds4: IQ1_S unfold: layer %d, %zu matrices, %.1f GB unfolded so far\n", l.il, jobs.size(),
+                              (double) iq1s_u_bytes.load() / 1e9);
+    }
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
         const int ne = (int) ents.size();
@@ -9177,13 +9329,27 @@ struct Model::Impl {
         if (ds4_dbg("DS4_CPU_LOG") && !reg) { reg = true; std::atexit([] { std::fprintf(stderr, "cpu_experts_iq phases (ms over %ld calls): prefetch %.1f, quant1 %.1f, gate_up %.1f, quant2 %.1f, down %.1f\n", n_calls, t_pre, t_q1, t_r1, t_q2, t_r2); }); }
         const bool cpulog = ds4_dbg("DS4_CPU_LOG");   // (the Mac engine's counters; false elsewhere)
         if (cpulog) ++n_calls;
+        const bool iq1s_u_on = gg::iq1s_unfold_enabled() && (fm.tg == gg::kTypeIQ1_S || fm.td == gg::kTypeIQ1_S);
+        if (iq1s_u_on) iq1s_u_prepare(l, ents);
+        if (iq1s_u_on && !iq1s_u_check && std::getenv("DS4_IQ1S_UNFOLD_CHECK") != nullptr && std::atoi(std::getenv("DS4_IQ1S_UNFOLD_CHECK")) != 0) {
+            iq1s_u_check = true;
+        }
+        if (iq1s_u_check) {
+            static long ncall = 0;
+            if (++ncall % 1000 == 0)
+                std::fprintf(stderr, "ds4: IQ1S_UNFOLD_CHECK after %ld calls: %lld row dots checked against the original path, %lld differ\n",
+                             ncall, iq1s_u_checked.load(), iq1s_u_bad.load());
+        }
         double tp0 = now_ms();
         const float lim = g.lim;
         if (!mmap_warm_all) {
             std::vector<std::pair<const void*, size_t>> want;
             for (const Ent& en : ents)
                 if (!store && (l.ram.empty() || l.ram[(size_t) en.e] < 0))
-                    for (int r = 0; r < 3; ++r) want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
+                    for (int r = 0; r < 3; ++r) {
+                        if (iq1s_u_on && iq1s_u_part(l, en.e, r, 0)) continue;   // (read from its unfolded copy)
+                        want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
+                    }
             static const bool pf_all = std::getenv("DS4_IQ_PF_COLD") == nullptr || std::atoi(std::getenv("DS4_IQ_PF_COLD")) == 0;
 #if defined(__APPLE__)
             if (pf_all && ds4_dbg("DS4_CPU_LOG")) {
@@ -9261,6 +9427,20 @@ struct Model::Impl {
                 if (gu_q10) {
                     gg::q10_gate_up_lut(mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), fm.gu_row, E,
                                         ap, en.n, hp, r0 - X * FFh, r1 - X * FFh, lim);
+                } else if (const uint8_t* ug = iq1s_u_on ? iq1s_u_part(l, en.e, 0, X) : nullptr; ug && iq1s_u_part(l, en.e, 1, X)) {
+                    gg::iq1s_u_gate_up(fm, ug, iq1s_u_part(l, en.e, 1, X), ap, en.n, hp, r0 - X * FFh, r1 - X * FFh, lim);
+                    if (iq1s_u_check) {   // DS4_IQ1S_UNFOLD_CHECK=1: the same rows by the original path, bit for bit
+                        static thread_local std::vector<float> chk[kEntMax];
+                        float* cp[kEntMax];
+                        for (int i = 0; i < en.n; ++i) { chk[i].assign((size_t) (r1 - X * FFh), 0.f); cp[i] = chk[i].data(); }
+                        gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, cp,
+                                           r0 - X * FFh, r1 - X * FFh, lim);
+                        for (int i = 0; i < en.n; ++i) {
+                            iq1s_u_checked += r1 - r0;
+                            for (int r = r0 - X * FFh; r < r1 - X * FFh; ++r)
+                                if (std::memcmp(&cp[i][r], &hp[i][r], 4) != 0) ++iq1s_u_bad;
+                        }
+                    }
                 } else {
                     gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
                                        r0 - X * FFh, r1 - X * FFh, lim);
@@ -9306,6 +9486,19 @@ struct Model::Impl {
                 }
                 if (dn_q10) {
                     gg::q10_rows_lut(mx_part_ptr(l, en.e, 2, X), fm.d_row, FF, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                } else if (const uint8_t* ud = iq1s_u_on ? iq1s_u_part(l, en.e, 2, X) : nullptr) {
+                    gg::iq1s_u_down(fm, ud, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                    if (iq1s_u_check) {
+                        static thread_local std::vector<float> chk[kEntMax];
+                        float* cp[kEntMax];
+                        for (int i = 0; i < en.n; ++i) { chk[i].assign((size_t) (r1 - X * Eh), 0.f); cp[i] = chk[i].data(); }
+                        gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, cp, r0 - X * Eh, r1 - X * Eh);
+                        for (int i = 0; i < en.n; ++i) {
+                            iq1s_u_checked += r1 - r0;
+                            for (int r = r0 - X * Eh; r < r1 - X * Eh; ++r)
+                                if (std::memcmp(&cp[i][r], &yp[i][r], 4) != 0) ++iq1s_u_bad;
+                        }
+                    }
                 } else {
                     gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
                 }

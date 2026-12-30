@@ -92,6 +92,15 @@ const char* mx_tier_name(int t);
 /// Whether the rows of `type` are ds4's own here (IQ3_XXS / IQ3_S on AVX2 / AVX-512 VBMI: ggml-cpu's numbers bit for
 /// bit, checked against its dot on first use; DS4_IQ_OWN=0 turns them off) rather than ggml's / the GLM lane's.
 bool iq_cpu_own_rows(int type);
+/// Unfolded IQ1_S experts (opt-in, DS4_IQ1S_UNFOLD=1; strata/quant/iq1s_unfold.hpp): the CPU lane's IQ1_S rows rewritten at
+/// load as bit masks, no grid lookup, the same bits as the AVX2 dot.  On only where the gather dot is (caps().gather_fast).
+constexpr int kTypeIQ1_S = 19;
+bool iq1s_unfold_enabled();
+size_t iq1s_u_row_bytes(int k);
+void iq1s_u_unfold(const uint8_t* src, uint8_t* dst, int rows, int k);
+void iq1s_u_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt, float* const* ff,
+                    int r0, int r1, float limit);
+void iq1s_u_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1);
 /// IQ1_S's own multi-token rows (the same bits as ggml-cpu's dot): allowed by default; the engine turns them off where
 /// the one-GPU decode path is off (Model::Impl::one_gpu_path), so those setups keep ggml's rows as before.
 void iq_cpu_iq1s_rows(bool on);
