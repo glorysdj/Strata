@@ -9282,6 +9282,9 @@ struct Model::Impl {
                     iq1s_u_cmp_bytes += (long long) mx_part_bytes(l, r);
                     if (std::memcmp(cp, fp, mx_part_bytes(l, r)) != 0) ++iq1s_u_cmp_bad;
                 }
+                // order: the copy is unfolded first (above), then madvise, and the released flag is set only once madvise succeeded; release=true
+                // is passed only from the load (iq1s_u_prepare's caller after preload_store), when no reader of the copies runs yet - a later
+                // caller would need the flag set before the pages go, or a lock the readers take
                 if (fp != nullptr && a1 > a0 && madvise((void*) a0, a1 - a0, MADV_DONTNEED) == 0) {
                     ++iq1s_u_rel_n;
                     R[(size_t) e * 3 + (size_t) r] = 1;   // (the part-pages at its ends stay: they hold the neighbours' bytes)
